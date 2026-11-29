@@ -1588,6 +1588,34 @@ def suno_requeue_uncreated(root, job_id, *, reason=None, delay=5.0):
         return job
 
 
+def flow_requeue_refused(root, job_id, *, reason=None, delay=60.0):
+    """A Flow job whose tile Flow failed with "unusual activity, please wait"
+    (the account was throttled; nothing was made) goes back to the queue with
+    its submission cleared, at most 3 times. Checked by the desktop worker."""
+    with _state_lock(root):
+        job = load_job(root, job_id)
+        if (job.get("request") or {}).get("engine") not in (None, "", "flow"):
+            raise ValueError("only Google Flow jobs can be requeued this way")
+        if job.get("state") not in {"generating", "submitting", "waiting_for_browser"}:
+            raise ValueError(f"media job cannot be requeued from state {job.get('state')}")
+        recovery = dict(job.get("recovery") or {})
+        count = int(recovery.get("flow_throttle_requeues") or 0) + 1
+        if count > 3:
+            raise ValueError("this Flow job was already requeued 3 times after throttling")
+        recovery["flow_throttle_requeues"] = count
+        job["recovery"] = recovery
+        job["provider_submission"] = None
+        job["submission_phase"] = "preparing"
+        job["reconcile_required"] = False
+        job["state"] = "queued"
+        job["claimed_by"] = None
+        job["claimed_at"] = None
+        job["retry_after"] = time.time() + max(0.0, min(float(delay or 0), 1800.0))
+        job.setdefault("history", []).append(_event("queued", reason or "Google Flow throttled this account; queued again"))
+        _save_job(root, job)
+        return job
+
+
 def release_job(root, job_id, *, delay=15.0, reason=None):
     """Return a claimed job to the queue before its paid submission.
 

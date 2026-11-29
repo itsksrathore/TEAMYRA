@@ -862,6 +862,7 @@ class MediaJobConsumer {
       }).catch(() => {});
       this.enqueueDownload(ctx);
     }
+    await this.handleThrottle(states);
     await this.attributeRegionFailures(states);
     const { noResultMs } = this.patience();
     for (const ctx of this.waiting()) {
@@ -909,6 +910,34 @@ class MediaJobConsumer {
   // newest tile at its submission (minus those already there), so failures that
   // scroll into view later never land on new jobs; jobs whose own in-progress
   // tile is visible are excluded. Jobs sharing a region use the deferred rule.
+  // Google Flow failed tiles with "We noticed some unusual activity. Please
+  // wait a few moments before retrying" (2026-11-29: account 1 sent bulk jobs
+  // back to back and every new video failed so). The account rests; a job
+  // whose tile failed so (nothing of it still rendering, no result) goes back
+  // to the queue for a fresh submission instead of failing as "no result".
+  async handleThrottle(states) {
+    const hit = this.waiting().filter(ctx => Number(states.get(ctx.jobId)?.region?.throttled) > 0);
+    if (!hit.length) return;
+    // Rest the account only for newly seen throttled tiles: the old ones stay
+    // on the page above jobs still waiting.
+    this.throttleSeen = this.throttleSeen || new Map();
+    let fresh = false;
+    for (const ctx of hit) {
+      const region = states.get(ctx.jobId).region;
+      if (Number(region.throttled) > (this.throttleSeen.get(region.top) || 0)) fresh = true;
+      this.throttleSeen.set(region.top, Math.max(this.throttleSeen.get(region.top) || 0, Number(region.throttled)));
+    }
+    if (fresh) this.onAccountProblem?.('rate_limited', 'Google Flow reported unusual activity; resting this account');
+    for (const ctx of hit) {
+      const state = states.get(ctx.jobId);
+      if (state.state !== 'generating' || Number(state.region?.pending) > 0) continue;
+      if (Date.now() - ctx.submittedAt < 45000) continue;
+      const requeued = await callCore('media.flow-requeue', { job_id: ctx.jobId, delay: 60,
+        reason: 'Google Flow refused it for unusual activity (throttled); queued again' }).catch(() => null);
+      if (requeued?.state === 'queued') this.finish(ctx);
+    }
+  }
+
   async attributeRegionFailures(states) {
     const groups = new Map();
     for (const ctx of this.waiting()) {

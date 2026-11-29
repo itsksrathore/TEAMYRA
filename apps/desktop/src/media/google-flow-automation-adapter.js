@@ -8,6 +8,7 @@ const { FlowReferenceController } = require('./flow-reference-controller');
 const FLOW_HOME = 'https://flow.google.com/';
 const AUTH_WORDS = ['sign in', 'log in', 'choose an account'];
 const CHALLENGE_WORDS = ['verify you are human', 'unusual activity', 'captcha'];
+const FLOW_THROTTLE_RE = /unusual activity|wait a few moments before retrying/i;
 const RATE_WORDS = ['rate limit', 'try again later', 'too many requests'];
 const CREDIT_WORDS = [
   'credits exhausted',
@@ -1067,6 +1068,9 @@ class GoogleFlowAutomationAdapter {
       // Tiles above this job's baseline still rendering (any prompt): one of
       // them may be this job's, slow while many generations run at once.
       pending: region.filter(result => !result.ready && !result.failed).length,
+      // Failed with Google's "unusual activity, please wait" text: the account
+      // is throttled, the prompt is fine.
+      throttled: region.filter(result => result.failed && FLOW_THROTTLE_RE.test(result.text || '')).length,
       pending_seen: Boolean(prefix) && region.some(result => !result.ready && !result.failed &&
         normalizePrompt(result.text).includes(prefix))
     };

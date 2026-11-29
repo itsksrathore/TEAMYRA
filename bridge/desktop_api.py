@@ -231,6 +231,9 @@ def handle(action, payload):
     if action == "media.suno-requeue":
         return media_engine.suno_requeue_uncreated(ROOT, payload["job_id"], reason=payload.get("reason"),
                                                    delay=payload.get("delay", 5))
+    if action == "media.flow-requeue":
+        return media_engine.flow_requeue_refused(ROOT, payload["job_id"], reason=payload.get("reason"),
+                                                 delay=payload.get("delay", 60))
     if action == "media.release":
         return media_engine.release_job(ROOT, payload["job_id"], delay=payload.get("delay", 15),
                                         reason=payload.get("reason"))

@@ -63,6 +63,8 @@ const STALE_STATUS_MS = 10 * 60 * 1000;
 // An account that ran out of Flow credits takes no new work for this long
 // while other accounts can (its accepted generations still finish).
 const CREDITS_PARK_MS = 30 * 60 * 1000;
+// Flow said "unusual activity, please wait": the account takes no new work for this long.
+const THROTTLE_PARK_MS = 8 * 60 * 1000;
 const RECHECK_DELAYS_MS = [45000, 90000, 180000, 300000, 600000, 600000];
 // One whose Flow upload terms are not accepted is tried again after this, or
 // as soon as the user opens it in TEAMYRA (where they can accept them).
@@ -330,12 +332,14 @@ class GoogleMediaProfileRuntime {
   // again. Signed out or challenged parks it only when another account works;
   // alone, jobs wait in needs_user_auth for the user as before.
   accountProblem(kind, reason = '') {
-    const timed = kind === 'credits' || kind === 'upload_terms';
+    const timed = kind === 'credits' || kind === 'upload_terms' || kind === 'rate_limited';
+    // One throttle sighting per poll: an account already resting stays as it is.
+    if (kind === 'rate_limited' && this.parkedUntil > Date.now()) return true;
     if (!timed && !this.engine?.otherWorking(this.profileId)) return false;
     console.warn('[google-media] account ' + this.profileId + ' parked: ' + kind + ' (' + reason + ')');
     this.parkReason = String(reason || kind);
     if (timed) {
-      this.parkedUntil = Date.now() + (kind === 'credits' ? CREDITS_PARK_MS : TERMS_PARK_MS);
+      this.parkedUntil = Date.now() + (kind === 'credits' ? CREDITS_PARK_MS : kind === 'rate_limited' ? THROTTLE_PARK_MS : TERMS_PARK_MS);
       for (const consumer of this.visualConsumers()) {
         consumer.pausedUntil = Math.max(consumer.pausedUntil, this.parkedUntil);
         consumer.pauseReason = this.parkReason;

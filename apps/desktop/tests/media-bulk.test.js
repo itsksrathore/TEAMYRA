@@ -586,7 +586,7 @@ async function pipelineTests(temp) {
   const regionJob = { request: { type: 'video', prompt: 'Shot C29 (take 4) - candy land' }, provider_submission: { baseline_result_keys: ['top'] } };
   assert.deepEqual(JSON.parse(JSON.stringify(regionFlow.regionFor(regionJob, [
     { key: '', failed: true, text: 'Failed' }, { key: 'top', ready: true }, { key: '', failed: true, text: 'Failed old' }]))),
-    { top: 'top', failed: 1, pending: 0, pending_seen: false });
+    { top: 'top', failed: 1, pending: 0, pending_seen: false, throttled: 0 });
   assert.equal(regionFlow.regionFor(regionJob, [{ key: '', ready: false, failed: false, text: 'play_circle 26% Shot C29 (take 4) - candy land' },
     { key: 'top', ready: true }]).pending_seen, true);
   const regional = new matchLoaded.MediaJobConsumer({ surface: 'visual', provider, downloadManager });
