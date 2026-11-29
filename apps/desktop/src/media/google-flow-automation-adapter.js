@@ -1064,6 +1064,9 @@ class GoogleFlowAutomationAdapter {
     return {
       top,
       failed: region.filter(result => result.failed).length,
+      // Tiles above this job's baseline still rendering (any prompt): one of
+      // them may be this job's, slow while many generations run at once.
+      pending: region.filter(result => !result.ready && !result.failed).length,
       pending_seen: Boolean(prefix) && region.some(result => !result.ready && !result.failed &&
         normalizePrompt(result.text).includes(prefix))
     };

@@ -868,6 +868,10 @@ class MediaJobConsumer {
       const age = Date.now() - ctx.submittedAt;
       const state = states.get(ctx.jobId);
       if (!state?.searched || age < noResultMs) continue;
+      // Flow is still rendering tiles newer than this submission: wait up to
+      // the generation timeout before calling it no result (2026-11-29: busy
+      // bulk runs and restarts gave up on jobs after 6 min while they rendered).
+      if (Number(state.region?.pending) > 0 && age < GENERATION_TIMEOUT_MS - 60000) continue;
       // A resumed job gets at least one full search before it is given up.
       if (Date.now() - (ctx.watchStartedAt || ctx.submittedAt) < 20000) continue;
       const freshFailures = state.region && !state.region.pending_seen ? Number(ctx.regionFresh) : 0;
