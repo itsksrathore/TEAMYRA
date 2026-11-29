@@ -62,7 +62,9 @@ function classifyError(error) {
   // Explicit categories first: their messages mention credits/policy in passing.
   if (text.includes('result_match_failed')) return { state: 'failed', category: 'result_match_failed' };
   if (text.includes('provider_no_result')) return { state: 'failed', category: 'provider_no_result' };
-  if (text.includes('credits_exhausted') || text.includes('credits')) return { state: 'failed', category: 'credits_exhausted' };
+  // A selector failure lists the page's options, which include Flow's
+  // "Generating will use N credits": not a credits problem (2026-11-29).
+  if (text.includes('credits_exhausted') || /no credits|out of credits|not enough credits|credits (?:are )?exhausted/.test(text)) return { state: 'failed', category: 'credits_exhausted' };
   if (text.includes('policy_refusal') || text.includes('policy')) return { state: 'failed', category: 'policy_refusal' };
   if (text.includes('browser_probe_failed')) return { state: 'failed', category: 'browser_probe_failed' };
   // TEAMYRA Core itself did not answer (busy, or restarting): nothing about the
@@ -100,6 +102,26 @@ function moveFile(source, destination) {
     fs.copyFileSync(source, destination);
     fs.unlinkSync(source);
   }
+}
+
+// Optional pacing per Google account (2026-11-29: account 1 was throttled by
+// Google for sending bulk jobs back to back). media/flow-pace.json:
+// { "profiles": { "google": { "max_in_flight": 2, "submit_gap_s": 120 } } }
+// counts every Flow tab of the account. Re-read every 15 s; no file = no pace.
+const PACE_FILE = typeof __dirname === 'string' ? path.join(__dirname, '..', '..', '..', '..', 'media', 'flow-pace.json') : '';
+const paceState = { readAt: 0, data: null };
+const accountConsumers = new Map();
+const lastSubmitAt = new Map();
+function flowPace(profileId) {
+  // The desktop app only: tests and tools run without the owner's pace file.
+  if (!PACE_FILE || !globalThis.process?.versions?.electron) return null;
+  if (Date.now() - paceState.readAt > 15000) {
+    paceState.readAt = Date.now();
+    try { paceState.data = JSON.parse(fs.readFileSync(PACE_FILE, 'utf8')); } catch { paceState.data = null; }
+  }
+  const own = paceState.data?.profiles?.[profileId];
+  if (!own) return null;
+  return { maxInFlight: Math.max(1, Number(own.max_in_flight) || 1), gapMs: Math.max(0, Number(own.submit_gap_s) || 0) * 1000 };
 }
 
 function clampParallel(value, fallback) {
@@ -156,6 +178,8 @@ class MediaJobConsumer {
     this.pipeline = surface === 'visual';
     this.defaultParallel = clampParallel(maxParallel, this.pipeline ? DEFAULT_PARALLEL : 1);
     this.requestedParallel = this.defaultParallel;
+    if (!accountConsumers.has(profileId)) accountConsumers.set(profileId, new Set());
+    accountConsumers.get(profileId).add(this);
     this.adaptiveLimit = null;
     this.pausedUntil = 0;
     this.pauseReason = '';
@@ -236,10 +260,23 @@ class MediaJobConsumer {
     // Paused, parked or disabled: only finish jobs this tab already submitted
     // (reconcile and download, never a new Generate).
     const resumeOnly = Date.now() < this.pausedUntil || this.mayClaim() === false;
+    const pace = !resumeOnly && this.surface === 'visual' ? flowPace(this.profileId) : null;
+    let previousSubmit = null;
+    if (pace) {
+      const tabs = [...(accountConsumers.get(this.profileId) || [])];
+      const running = tabs.reduce((total, tab) => total + tab.inFlight.size + (tab.submitting ? 1 : 0), 0);
+      previousSubmit = lastSubmitAt.get(this.profileId) || 0;
+      if (running >= pace.maxInFlight || Date.now() - previousSubmit < pace.gapMs) {
+        this.schedule(5000);
+        return;
+      }
+      lastSubmitAt.set(this.profileId, Date.now());
+    }
     const job = await callCore('media.claim', { surface: this.surface, worker: this.workerName,
       lane: this.lane, lanes: this.lanes, refs_key: this.lastRefsKey,
       profile_id: this.profileId, main: this.isMain() !== false, resume_only: resumeOnly }, { timeout: 10000 });
     if (!job) {
+      if (pace) lastSubmitAt.set(this.profileId, previousSubmit);
       this.schedule(resumeOnly ? Math.max(this.pollMs, 15000) : this.pollMs);
       return;
     }
