@@ -796,6 +796,10 @@ class GoogleMediaEngine {
       .then(() => callCore('media.connection-status', {})).then(saved => {
       if (!saved || saved.provider !== 'google-media') return;
       for (const id of ids) this.restoreProfile(this.profiles.get(id), saved);
+      // Load the Flow tabs now: after a restart, claimed and queued jobs sat in
+      // "Preparing Google media browser worker" until something woke Google
+      // Media (2026-11-29). Idle tabs unload again on their own.
+      setTimeout(() => { try { this.wakeAll('visual'); } catch {} }, 5000);
     }).catch(() => {});
   }
 
