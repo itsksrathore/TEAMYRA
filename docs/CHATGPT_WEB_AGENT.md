@@ -119,6 +119,7 @@ Supported tools:
 - `git.commit`
 - `git.restore`
 - `chatgpt.save_image` (ChatGPT accounts only; see "Generated images")
+- `muse.save_audio` (Muse accounts only): saves an audio file Muse attached to its reply, checked against the SHA256 Muse reports; see "Audio files" in `MUSE_WEB_AGENT.md`
 
 ### Generated images (`chatgpt.save_image`)
 

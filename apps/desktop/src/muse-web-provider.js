@@ -33,10 +33,19 @@ const MUSE_SITE = {
     partitionBase: 'persist:teamyra-muse-profile', cookieUrl: 'https://muse.ai'
   }),
   adapter: (webContents, options) => new MuseAutomationAdapter(webContents, options),
+  // Muse makes audio (its own text-to-speech) in its cloud computer and shows
+  // it in the chat as an audio attachment. muse.save_audio reads that
+  // attachment from the page into the project (2026-11-29): the text bridge
+  // cannot carry binary files, and a share link (public for 48 h) needs an
+  // approval card a job never sees.
+  audioTool: 'muse.save_audio',
   // Muse has its own computer in Meta's cloud and does tasks there by default.
   promptRules: [
     'The project is on the user\'s Windows PC, not in your cloud computer. Do not use your Secure VM, its browser or terminal, ' +
-      'connected apps, scheduled tasks or any built-in tool for this job; TEAMYRA_TOOL_REQUEST is the only way to reach the project.',
+      'connected apps, scheduled tasks or any built-in tool for this job; TEAMYRA_TOOL_REQUEST is the only way to reach the project. ' +
+      'One exception: when the task asks for audio you make yourself (text-to-speech, voice-over), make it with your own tools in your ' +
+      'workspace, attach the audio file to your reply in this chat, and in that same reply (or the next) save it with muse.save_audio, ' +
+      'giving the SHA256 you computed for the file. Do not create share links, uploads or anything that needs an approval.',
     'Do not ask for approvals or start background tasks: do the work here, step by step, through TEAMYRA tools.',
     // TEAMYRA reads Muse's answer from the page, which drops backslashes,
     // Markdown characters and anything that looks like an HTML tag ("<id>"):
