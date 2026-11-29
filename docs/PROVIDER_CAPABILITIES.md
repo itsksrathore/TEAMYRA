@@ -39,6 +39,11 @@ TEAMYRA only enables provider features that can be verified through the provider
 - CAPTCHA, login and human-verification handling: user-interactive only; TEAMYRA does not bypass provider security.
 - DOM automation reliability: semantic selector fallbacks are implemented, but production UI changes can require adapter maintenance.
 
+## Muse Web
+
+- Muse app account (muse.ai) through TEAMYRA Desktop, on the shared web-chat worker (`muse-normal`, `muse-<profile>`); see docs/MUSE_WEB_AGENT.md.
+- Audio files: `muse.save_audio` saves an audio file Muse made in its cloud workspace (text-to-speech) and attached to its reply. TEAMYRA reads it from the page's own player and checks its size, its SHA256 against the hash Muse reported, and its format; the core then writes it into the workspace with `filesystem.write`'s checks. There is no share link, upload or base64 text.
+
 ## Policy
 
 When a provider later exposes a stable capability, TEAMYRA should add it behind an adapter-level capability flag, add automated tests, verify it on the target OS, and only then expose it in routing or UI.

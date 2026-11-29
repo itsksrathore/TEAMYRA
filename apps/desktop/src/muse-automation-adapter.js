@@ -38,6 +38,31 @@ const CHALLENGE_DETECT_JS = `(() => {
   return !document.querySelector(${JSON.stringify(PROMPT_SELECTOR)}) && phrases.test((document.body?.innerText || '').slice(0, 12000));
 })()`;
 
+// Audio files Muse attaches to its replies (checked 2026-11-29). Each shows as
+// `[data-testid="hatch-chat-attachment-presentation-audio"]` with a Play
+// button; the widget's React props hold `presentation.data.audio` with the
+// VM path (sandbox://workspace/...), label (file name), mime and byteLen. The
+// page plays it from a blob: URL it fetches over its own VM gateway (signed
+// in, no public link); that blob holds the file's exact bytes.
+const AUDIO_WIDGET_SELECTOR = '[data-testid="hatch-chat-attachment-presentation-audio"]';
+const AUDIO_JS = `
+  const museAudioWidgets = () => [...document.querySelectorAll(${JSON.stringify(AUDIO_WIDGET_SELECTOR)})];
+  const museAudioInfo = node => {
+    const key = Object.keys(node).find(name => name.startsWith('__reactFiber'));
+    for (let fiber = key ? node[key] : null, depth = 0; fiber && depth < 15; fiber = fiber.return, depth += 1) {
+      const presentation = fiber.memoizedProps && fiber.memoizedProps.presentation;
+      const audio = presentation && presentation.data && presentation.data.audio;
+      if (audio && typeof audio === 'object') {
+        return { label: String(audio.label || presentation.displayText || ''), path: String(audio.path || ''),
+          mime: String(audio.mime || ''), byteLen: Number(audio.byteLen) || null, missing: audio.missing === true,
+          messageId: String(presentation.presentationMessageId || presentation.hostMessageId || ''),
+          createdAt: String(presentation.createdAt || '') };
+      }
+    }
+    return { label: (node.innerText || '').trim().split('\\n')[0] || '', path: '', mime: '', byteLen: null, missing: false, messageId: '', createdAt: '' };
+  };
+`;
+
 // Muse's page (muse.ai) for the shared web-chat worker. The reply wait, the
 // tool protocol parser and the bounded page calls come from the ChatGPT
 // adapter; only reading and driving the page differ.
@@ -205,6 +230,88 @@ class MuseAutomationAdapter extends ChatGPTAutomationAdapter {
     })()`);
   }
 
+  // Every audio attachment in this conversation, oldest first.
+  async audioAttachments() {
+    const found = await this.evaluate(`(() => {${AUDIO_JS}
+      return museAudioWidgets().map((node, index) => ({ index, ...museAudioInfo(node) }));
+    })()`);
+    return Array.isArray(found) ? found : [];
+  }
+
+  // The bytes of audio attachment `index` (audioAttachments order), read from
+  // the page's own player: Play is pressed with the page muted, the player's
+  // blob is read and playback stops. No download, no share link.
+  async captureAudioAttachment(index, { timeoutMs = 20000, pollMs = 250 } = {}) {
+    const contents = this.webContents;
+    const wasMuted = contents?.isAudioMuted?.() === true;
+    try { contents?.setAudioMuted?.(true); } catch {}
+    const at = JSON.stringify(Number(index));
+    try {
+      const started = await this.evaluate(`(() => {${AUDIO_JS}
+        const node = museAudioWidgets()[${at}];
+        if (!node) return { ok: false, error: 'attachment not found' };
+        const state = { element: null };
+        window.__teamyraAudioCapture = state;
+        const proto = HTMLMediaElement.prototype;
+        const play = proto.play;
+        state.hook = function () {
+          this.muted = true;
+          if (!state.element) state.element = this;
+          return play.apply(this, arguments);
+        };
+        state.restore = () => { if (proto.play === state.hook) proto.play = play; };
+        proto.play = state.hook;
+        const button = label => node.querySelector('button[aria-label="' + label + '"]');
+        // Already playing: pause, so Play calls play() on its element again.
+        if (button('Pause')) button('Pause').click();
+        const playButton = button('Play');
+        if (!playButton || playButton.getAttribute('aria-disabled') === 'true') {
+          state.restore();
+          return { ok: false, error: 'the attachment has no Play button (the file may be missing in the Muse workspace)' };
+        }
+        playButton.click();
+        return { ok: true };
+      })()`);
+      if (!started?.ok) return started || { ok: false, error: 'could not start the player' };
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        const source = await this.evaluate(`(() => {
+          const element = window.__teamyraAudioCapture && window.__teamyraAudioCapture.element;
+          return { src: element ? (element.currentSrc || element.src || '') : '', failed: !!(element && element.error) };
+        })()`);
+        if (source?.src || source?.failed) break;
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+      }
+      // Read the player's source inside the page and stop playback.
+      return await this.evaluate(`(async () => {
+        const state = window.__teamyraAudioCapture;
+        if (!state) return { ok: false, error: 'capture state lost (the page reloaded)' };
+        state.restore();
+        delete window.__teamyraAudioCapture;
+        const element = state.element;
+        if (!element) return { ok: false, error: 'the Play button started no player within ${Math.round(timeoutMs / 1000)} s' };
+        try { element.pause(); element.currentTime = 0; } catch {}
+        const src = element.currentSrc || element.src || '';
+        if (!src) return { ok: false, error: 'the player has no source' + (element.error ? ' (' + (element.error.message || element.error.code) + ')' : '') };
+        try {
+          const response = await fetch(src);
+          if (!response.ok) return { ok: false, error: 'the player source answered HTTP ' + response.status };
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          let binary = '';
+          for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+          }
+          return { ok: true, base64: btoa(binary), bytes: bytes.length, type: response.headers.get('content-type') || '',
+            source: src.startsWith('blob:') ? 'blob' : 'url' };
+        } catch (error) {
+          return { ok: false, error: 'could not read the player source: ' + String(error && error.message || error) };
+        }
+      })()`);
+    } finally {
+      try { if (!wasMuted) contents?.setAudioMuted?.(false); } catch {}
+    }
+  }
+
   // ChatGPT's conversation data is not available on muse.ai.
   async rawReplyText() {
     return '';
@@ -217,4 +324,4 @@ class MuseAutomationAdapter extends ChatGPTAutomationAdapter {
   }
 }
 
-module.exports = { MuseAutomationAdapter, MUSE_HOME, NEW_THREAD_URL, PROMPT_SELECTOR };
+module.exports = { MuseAutomationAdapter, MUSE_HOME, NEW_THREAD_URL, PROMPT_SELECTOR, AUDIO_WIDGET_SELECTOR };

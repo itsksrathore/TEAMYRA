@@ -40,3 +40,27 @@ Live check: Muse was given the ChatGPT bootstrap prompt plus the Secure VM rule 
 
   A user message shows `aria-busy=true` children while it is sending.
 - **Approvals:** Muse asks the user to approve some actions (purchases, emails) in its Approvals panel. Local work through TEAMYRA tools does not use them, but a reply that waits on an approval must be surfaced as `needs_user`, not as a finished job.
+
+## Audio files (`muse.save_audio`)
+
+Muse can make audio (its own text-to-speech) in its cloud computer, but the text tool bridge cannot carry binary files: a request carries about 4,000 characters, and Muse would have to type the audio as base64. Its own share link is public for 48 hours and needs an approval card that a worker job never sees. So TEAMYRA takes the audio from the chat page instead, the same way Suno previews are saved from the page's own playback.
+
+How a job delivers an audio file:
+
+1. Muse makes the file in its workspace (for example `~/workspace/voice/short-S2.mp3`) and computes its SHA256 (`sha256sum`).
+2. It attaches the file to its reply in the chat, where the file shows as an audio player.
+3. In that same reply, or the next one, it sends (inside a code block, like every Muse write):
+   `TEAMYRA_TOOL_REQUEST {"tool":"muse.save_audio","args":{"name":"short-S2.mp3","path":"short-S2.mp3","sha256":"<64 hex>"}}`
+   - `name` is the attachment's file name. It defaults to the file name of `path`, and the newest attachment with that name is used.
+   - `path` is the target inside the job workspace, and needs an audio extension: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`/`.opus` or `.flac`.
+   - `sha256` is required.
+4. TEAMYRA reads the bytes and saves them (`MuseWebProvider.saveChatAudio`, `MuseAutomationAdapter.audioAttachments` / `captureAudioAttachment`):
+   - It finds the attachment, `[data-testid="hatch-chat-attachment-presentation-audio"]`. The widget's React props (`presentation.data.audio`) give the label, the VM path (`sandbox://workspace/...`), the mime type and `byteLen`.
+   - It mutes the page and presses the widget's Play button. The page then loads its player from a `blob:` URL that it fetched over its own signed-in VM gateway. TEAMYRA reads that blob inside the page and stops playback. The VM's `*.metaaivm.com/media/raw/...` URL cannot be fetched directly (no CORS), and nothing is downloaded or shared.
+   - It checks the bytes: the size must match `byteLen`, the SHA256 must match the one Muse reported, and the first bytes must be the container the extension names (`chat-audio-file.js`). The file can be at most 50 MB. If any check fails, nothing is saved, and the error gives the real hash.
+   - It stages the bytes under the job folder. The core then moves them into the workspace with `filesystem.write`'s checks (`save_staged_file`: permissions, path, backup, audit). Read-only jobs cannot save audio.
+5. The result gives `path`, `bytes`, `sha256`, `sha256_verified: true`, `format`, `attachment` and `source_path`, so `expect_files` passes once the file is written.
+
+If an expected audio file is still missing when Muse gives its final answer, the "expected outputs missing" reminder shows the exact `muse.save_audio` request for that file. Muse's prompt allows its own TTS tools only for this, and forbids share links, uploads and anything else that needs an approval.
+
+Checked live on 2026-11-29: the blob behind the page's player for `doc-V2.mp3` had SHA256 `1269bce4…40d6f1`, 126,654 bytes, the same as the hash Muse reported for the file in its VM.

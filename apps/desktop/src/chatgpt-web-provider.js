@@ -7,6 +7,7 @@ const { WorkspaceBridge } = require('./workspace-bridge');
 const { JobProcesses, jobProcesses } = require('./job-processes');
 const { JobInspector } = require('./job-inspect');
 const imageFile = require('./image-file');
+const audioFile = require('./chat-audio-file');
 const { Buffer } = require('node:buffer');
 const { callCore } = require('./core-api');
 const { limitNotice, replyLimitNotice, isBlockNotice, limitScript } = require('./limit-detect');
@@ -89,7 +90,7 @@ const READ_ONLY_BLOCKED_TOOLS = new Set([
   'process.start', 'process.write',
   'filesystem.create', 'filesystem.write', 'filesystem.patch', 'filesystem.move',
   'filesystem.rename', 'filesystem.delete', 'terminal.run', 'git.add', 'git.commit', 'git.restore',
-  'chatgpt.save_image'
+  'chatgpt.save_image', 'muse.save_audio'
 ]);
 const SAVE_IMAGE_TOOL = 'chatgpt.save_image';
 const SAVE_IMAGE_ARGS = new Set(['path', 'index']);
@@ -97,6 +98,9 @@ const SAVE_IMAGE_ARGS = new Set(['path', 'index']);
 // per job before it is accepted as the final answer.
 const MAX_IMAGE_NUDGES = 2;
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 60000;
+// <site>.save_audio (sites with `audioTool`, e.g. Muse): saves an audio file
+// the chat attached to a reply, checked against the SHA256 the chat reports.
+const SAVE_AUDIO_ARGS = new Set(['path', 'name', 'sha256']);
 const MAX_JOB_ATTACHMENTS = 10;
 const ALLOWED_HOSTS = new Set([
   'chatgpt.com', 'www.chatgpt.com', 'auth.openai.com', 'auth0.openai.com', 'openai.com', 'www.openai.com',
@@ -185,6 +189,12 @@ function safeHttps(url, hosts = ALLOWED_HOSTS) {
 
 function safePopupUrl(url, hosts = ALLOWED_HOSTS) {
   return url === 'about:blank' || safeHttps(url, hosts);
+}
+
+// Example arguments of the audio tool for an expected output file.
+function audioArgsFor(file) {
+  const target = String(file || '').replace(/\\/g, '/');
+  return { name: path.posix.basename(target), path: target, sha256: '<sha256>' };
 }
 
 function missingExpectedOutputs(workspace, paths = []) {
@@ -1910,6 +1920,80 @@ class ChatGPTWebProvider {
     };
   }
 
+  // <site>.save_audio: saves an audio file the chat attached to one of its
+  // replies to `path` inside the job workspace. `name` picks the attachment by
+  // file name (the newest one with that name); `sha256` is the hash the chat
+  // computed in its own workspace, and the saved bytes must match it.
+  async saveChatAudio(job, workspace, args, permissions) {
+    const unknown = Object.keys(args || {}).filter(key => !SAVE_AUDIO_ARGS.has(key));
+    if (unknown.length) throw new Error(`unknown argument(s) ${unknown.join(', ')}; allowed: name, path, sha256`);
+    const target = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!target) throw new Error('path is required, e.g. {"name":"clip.mp3","path":"audio/clip.mp3","sha256":"..."}');
+    const format = audioFile.audioFormatForPath(target);
+    if (!format) throw new Error('path must end in an audio extension (.mp3, .wav, .m4a, .aac, .ogg, .opus, .flac)');
+    const expected = audioFile.normalSha256(args.sha256);
+    if (!expected) throw new Error('sha256 is required: the 64-hex SHA256 of the file in your workspace (sha256sum <file>)');
+    const name = (typeof args.name === 'string' && args.name.trim()) || path.posix.basename(target.replace(/\\/g, '/'));
+    if (typeof this.automation?.audioAttachments !== 'function' || typeof this.automation?.captureAudioAttachment !== 'function') {
+      throw new Error('this worker cannot read audio attachments');
+    }
+    const attachments = await this.automation.audioAttachments();
+    const wanted = name.toLowerCase();
+    const named = item => [item.label, path.posix.basename(String(item.path || ''))]
+      .some(value => String(value || '').toLowerCase() === wanted);
+    const match = attachments.filter(named).at(-1);
+    if (!match) {
+      const seen = [...new Set(attachments.map(item => item.label).filter(Boolean))].slice(-20);
+      throw new Error(`no audio attachment named ${name} is visible in this conversation. Attach the file to your reply first ` +
+        '(it shows as an audio player), then send this request' + (seen.length ? '. Audio attachments here: ' + JSON.stringify(seen) : ''));
+    }
+    if (match.missing) throw new Error(`the attachment ${name} says its file is missing in your workspace; create it again and attach it`);
+    const captured = await this.automation.captureAudioAttachment(match.index);
+    if (!captured?.ok) throw new Error(`could not read the attachment ${name}: ${captured?.error || 'unknown error'}`);
+    const bytes = Buffer.from(String(captured.base64 || ''), 'base64');
+    if (!bytes.length || bytes.length > audioFile.MAX_AUDIO_BYTES) {
+      throw new Error(`the attachment ${name} has an invalid size (${bytes.length} bytes; at most ${audioFile.MAX_AUDIO_BYTES})`);
+    }
+    if (match.byteLen && bytes.length !== match.byteLen) {
+      throw new Error(`the attachment ${name} read ${bytes.length} bytes, but the chat lists ${match.byteLen}; nothing was saved`);
+    }
+    const actual = audioFile.sha256(bytes);
+    if (actual !== expected) {
+      throw new Error(`SHA256 mismatch for ${name}: the attachment is ${actual}, you reported ${expected}; nothing was saved. ` +
+        'Check that you attached the right file and hashed that same file.');
+    }
+    const container = audioFile.sniffAudio(bytes);
+    if (!container || !audioFile.AUDIO_FORMATS[format].accepts.includes(container)) {
+      throw new Error(`the attachment ${name} is ${container || 'not an audio file'} (${captured.type || match.mime || 'unknown type'}), ` +
+        `not ${format}; nothing was saved`);
+    }
+
+    // Staged under the job folder (no chat tool can read jobs/), then moved
+    // into the workspace by the core with filesystem.write's checks.
+    const stageDir = path.join(job.dir, 'chat-audio');
+    fs.mkdirSync(stageDir, { recursive: true });
+    const staged = path.join(stageDir, `${Date.now()}-${match.index}${path.extname(target).toLowerCase()}`);
+    fs.writeFileSync(staged, bytes);
+    let saved;
+    try {
+      saved = await this.workspaceBridge.saveStagedFile(workspace, target, staged, permissions);
+    } finally {
+      try { fs.rmSync(staged, { force: true }); } catch {}
+    }
+    return {
+      ok: true,
+      path: saved?.relative_path || target,
+      absolute_path: saved?.path || null,
+      bytes: bytes.length,
+      sha256: actual,
+      sha256_verified: true,
+      format: container,
+      attachment: match.label || name,
+      ...(match.path ? { source_path: match.path } : {}),
+      ...(saved?.backup ? { replaced_existing_file: true } : {})
+    };
+  }
+
   dispatchQueuedJobs() {
     // Job completion must never wait for (or fail because of) queue dispatch.
     Promise.resolve().then(() => callCore('scheduler.dispatch')).catch(error => {
@@ -1989,7 +2073,8 @@ class ChatGPTWebProvider {
         'When you need a local tool, reply with exactly one line and nothing else (no code fence):',
         'TEAMYRA_TOOL_REQUEST {"tool":"filesystem.read","args":{"path":"relative/path"}}',
         'Send one tool request per reply and wait for its TEAMYRA_TOOL_RESULT. The JSON must be valid; write paths with forward slashes (D:/project/file.txt), never backslashes.',
-        'Available tools: filesystem.list, filesystem.stat, filesystem.read, filesystem.search, code.map, code.symbol, filesystem.create, filesystem.write, filesystem.patch, filesystem.move, filesystem.rename, filesystem.delete, terminal.run, process.start, process.read, process.write, process.stop, process.list, page.check, screen.capture, git.status, git.diff, git.log, git.add, git.commit, git.restore' + (this.site.generatesImages ? ', ' + SAVE_IMAGE_TOOL : '') + '.',
+        'Available tools: filesystem.list, filesystem.stat, filesystem.read, filesystem.search, code.map, code.symbol, filesystem.create, filesystem.write, filesystem.patch, filesystem.move, filesystem.rename, filesystem.delete, terminal.run, process.start, process.read, process.write, process.stop, process.list, page.check, screen.capture, git.status, git.diff, git.log, git.add, git.commit, git.restore' + (this.site.generatesImages ? ', ' + SAVE_IMAGE_TOOL : '') +
+          (this.site.audioTool ? ', ' + this.site.audioTool : '') + '.',
         'Start with code.map to see the project, and use code.symbol to read one function instead of a whole file.',
         'code.map {path, budget_chars?, focus?}; code.symbol {path, name}.',
         'terminal.run waits for its command to finish, 60 s by default; for test suites and builds pass "timeout_seconds" (up to 1800), e.g. {"argv":["npm","run","check"],"timeout_seconds":600}. For a program that keeps running (dev server, the app, a watcher, an interactive program) use process.start {"command":"<PowerShell command>","cwd":"...","wait_for":"<regex of a ready line>","wait_seconds":30}: it returns a session_id and the output so far, and the program keeps running. Then process.read {"session_id","wait_for","wait_seconds"} for new output, process.write {"session_id","input"} to type into it, process.stop {"session_id"}; process.list shows them. They stop when the job ends.',
@@ -1998,6 +2083,12 @@ class ChatGPTWebProvider {
         ...(this.site.generatesImages ? ['Images: generate the image with your own image generation in one reply (that reply shows the image), then save it in your next reply with ' +
           'TEAMYRA_TOOL_REQUEST {"tool":"chatgpt.save_image","args":{"path":"relative/out.png","index":0}} — index counts the images of your newest reply that has images (0 = first). ' +
           'The format follows the extension (.png, .jpg, .webp). The result gives the saved path, bytes and pixel size; never write image files with filesystem.write.'] : []),
+        ...(this.site.audioTool ? ['Audio files (text-to-speech, voice-over, music) you make in your own workspace: attach the file to your reply in this chat ' +
+          '(it shows as an audio player), then save it into the project with TEAMYRA_TOOL_REQUEST ' +
+          JSON.stringify({ tool: this.site.audioTool, args: { name: 'clip.mp3', path: 'relative/clip.mp3', sha256: '<sha256 of the file in your workspace>' } }) +
+          ' (name is the attachment\'s file name, sha256 the 64-hex SHA256 you computed for that file with sha256sum). TEAMYRA reads the attachment from this chat ' +
+          '(no share link, no upload), checks its size and SHA256, and writes it; a mismatch saves nothing. Never send audio as base64 text, ' +
+          'never create public or share links, and never write audio files with filesystem.write.'] : []),
         fullAccess
           ? 'The user granted full PC access: absolute paths anywhere on this PC are allowed; relative paths resolve inside the workspace.'
           : 'Use relative paths inside the workspace.',
@@ -2140,6 +2231,10 @@ class ChatGPTWebProvider {
                 ? ['For an image file: generate the image in one reply, then save it in the next with TEAMYRA_TOOL_REQUEST ' +
                   JSON.stringify({ tool: SAVE_IMAGE_TOOL, args: { path: missing.find(file => imageFile.formatForPath(file)), index: 0 } }) + '.']
                 : []),
+              ...(this.site.audioTool && missing.some(file => audioFile.audioFormatForPath(file))
+                ? ['For an audio file: attach it to your reply in this chat, then save it with TEAMYRA_TOOL_REQUEST ' +
+                  JSON.stringify({ tool: this.site.audioTool, args: audioArgsFor(missing.find(file => audioFile.audioFormatForPath(file))) }) + '.']
+                : []),
               'Reply now with your next TEAMYRA_TOOL_REQUEST.'
             ].join('\n'));
             continue;
@@ -2252,6 +2347,8 @@ class ChatGPTWebProvider {
             });
           } else if (request.tool === SAVE_IMAGE_TOOL && this.site.generatesImages) {
             toolResult = await this.saveGeneratedImage(job, assignedWorkspace, request.args, taskPermissions);
+          } else if (this.site.audioTool && request.tool === this.site.audioTool) {
+            toolResult = await this.saveChatAudio(job, assignedWorkspace, request.args, taskPermissions);
           } else if (JobInspector.handles(request.tool)) {
             toolResult = await this.inspector.call(jobDir, request.tool, request.args, { workspace: assignedWorkspace });
           } else {
