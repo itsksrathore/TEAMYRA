@@ -389,7 +389,14 @@ const PROBES = {
     const worker = async () => {
       while (!failure && next < uris.length) {
         const index = next++;
-        const part = await fetch(new URL(uris[index], manifestUrl).href, { credentials: 'include' }).catch(error => ({ ok: false, status: 0, error }));
+        // A segment can answer 5xx for a moment (a fresh clip still being packaged, 2026-11-29: "segment 500"):
+        // up to 3 tries per segment before the read fails.
+        let part = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 1500));
+          part = await fetch(new URL(uris[index], manifestUrl).href, { credentials: 'include' }).catch(error => ({ ok: false, status: 0, error }));
+          if (part.ok || (part.status >= 400 && part.status < 500)) break;
+        }
         if (!part.ok) { failure = { ok: false, status: part.status, step: 'segment', segment: uris[index].split('?')[0] }; return; }
         const buffer = new Uint8Array(await part.arrayBuffer());
         bytes += buffer.length;
@@ -474,7 +481,13 @@ function findField(form, role) {
   const fields = form.fields || [];
   const pattern = FIELD_PATTERNS[role];
   const label = field => String(field.label || '');
-  if (role === 'style') return fields.find(field => pattern.test(label(field)) && !FIELD_PATTERNS.exclude.test(label(field)) && !/influence/i.test(label(field)) && !FIELD_PATTERNS.lyrics.test(label(field))) || null;
+  if (role === 'style') {
+    // The visible name first (the part before ' | '): the rest is placeholder/help text, which on the v5 Create page
+    // can mention lyrics or excluded styles (2026-11-29: "no Styles field" while the page showed "Styles").
+    const head = field => label(field).split(' | ')[0];
+    const ok = text => pattern.test(text) && !FIELD_PATTERNS.exclude.test(text) && !/influence/i.test(text) && !FIELD_PATTERNS.lyrics.test(text);
+    return fields.find(field => ok(head(field))) || fields.find(field => ok(label(field))) || null;
+  }
   if (role === 'description') {
     return fields.find(field => pattern.test(label(field)) && !FIELD_PATTERNS.lyrics.test(label(field)) && !FIELD_PATTERNS.style.test(label(field))) ||
       fields.find(field => field.kind === 'textarea' && !FIELD_PATTERNS.lyrics.test(label(field)) && !FIELD_PATTERNS.style.test(label(field)) &&
@@ -1126,7 +1139,12 @@ class SunoAdapter {
     let manifest = urls.manifest;
     if (!manifest && urls.serviceWorker) { manifest = manifestFor(summary); source = 'media_url'; }
     if (manifest) {
-      const read = await this.exec(probeScript('readStream', { manifest }), 240000);
+      let read = await this.exec(probeScript('readStream', { manifest }), 240000);
+      // A server error on the stream right after the clip finished: give Suno a moment and read it once more.
+      if (!read?.ok && (read?.status === 0 || read?.status >= 500)) {
+        await this.sleep(this.streamRetryMs ?? 20000);
+        read = await this.exec(probeScript('readStream', { manifest }), 240000);
+      }
       if (read?.ok) return { ...read, via: 'stream_segments', manifest_source: source };
       if (!summary.audio_url) throw new Error('download_failure: could not read the Suno playback stream (' + (read?.step || '') + ' ' + (read?.status || read?.error || '') + ')');
     }

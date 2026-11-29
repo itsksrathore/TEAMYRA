@@ -235,6 +235,12 @@ async function adapterTests() {
   const form = page.form();
   assert.equal(findField(form, 'description').idx, 'f-description');
   assert.equal(modelButton(form).text, 'v5');
+  // 2026-11-29: the Styles box's help text mentioned excluded styles / lyrics; its visible name decides.
+  const helpForm = { fields: [
+    { idx: 'f-lyr', label: 'Lyrics editor | Write your lyrics', kind: 'textarea' },
+    { idx: 'f-sty', label: 'Styles | genres, moods, instruments; put unwanted ones in Exclude styles, not in the lyrics', kind: 'textarea' },
+    { idx: 'f-exc', label: 'Exclude styles', kind: 'input' }] };
+  assert.equal(findField(helpForm, 'style').idx, 'f-sty');
   const applied = await adapter.fill({ suno_mode: 'custom', suno_model: 'v4.5', lyrics: '[Verse] rain', suno_style: 'indie pop', suno_title: 'Monsoon',
     suno_vocal_gender: 'female', suno_weirdness: 30, suno_style_influence: 70, suno_exclude_styles: 'metal', instrumental: false, suno_options: {} });
   assert.equal(applied.mode, 'custom');
