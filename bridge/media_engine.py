@@ -1591,12 +1591,15 @@ def suno_requeue_uncreated(root, job_id, *, reason=None, delay=5.0):
 def flow_requeue_refused(root, job_id, *, reason=None, delay=60.0):
     """A Flow job whose tile Flow failed with "unusual activity, please wait"
     (the account was throttled; nothing was made) goes back to the queue with
-    its submission cleared, at most 3 times. Checked by the desktop worker."""
+    its submission cleared, at most 3 times. Checked by the desktop worker.
+    A job already failed as provider_no_result (its tile failed so before
+    TEAMYRA knew the throttle text) may be requeued the same way."""
     with _state_lock(root):
         job = load_job(root, job_id)
         if (job.get("request") or {}).get("engine") not in (None, "", "flow"):
             raise ValueError("only Google Flow jobs can be requeued this way")
-        if job.get("state") not in {"generating", "submitting", "waiting_for_browser"}:
+        no_result = job.get("state") == "failed" and "provider_no_result" in str(job.get("error") or "")
+        if job.get("state") not in {"generating", "submitting", "waiting_for_browser"} and not no_result:
             raise ValueError(f"media job cannot be requeued from state {job.get('state')}")
         recovery = dict(job.get("recovery") or {})
         count = int(recovery.get("flow_throttle_requeues") or 0) + 1

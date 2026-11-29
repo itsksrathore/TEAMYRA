@@ -418,7 +418,7 @@ class MediaJobConsumer {
         job_id: jobId,
         provider_submission: submission,
         resume_state: 'generating'
-      }, { timeout: 15000 });
+      }, { timeout: 45000 });
     } else {
       await callCore('media.patch', { job_id: jobId, patch: { submission_phase: 'preparing' } });
       await this.update(jobId, 'submitting', this.inFlight.size
@@ -891,6 +891,10 @@ class MediaJobConsumer {
           'Do not resubmit (credits were already used); report it with teamyra.media_report_issue.'));
         continue;
       }
+      // Nothing of it exists in Flow (account 1 was throttled and Flow failed
+      // its tiles, 2026-11-29): queue the same job again for a fresh
+      // submission, at most 3 times; three such jobs in 10 min rest the account.
+      if (await this.requeueNoResult(ctx)) continue;
       await this.failJob(ctx, new Error('provider_no_result: Flow accepted this generation but no result appeared after ' +
         Math.round(age / 1000) + 's, and a full search of the project found none. This is usually a silent moderation refusal; reword the prompt and queue a new job.'));
     }
@@ -910,6 +914,20 @@ class MediaJobConsumer {
   // newest tile at its submission (minus those already there), so failures that
   // scroll into view later never land on new jobs; jobs whose own in-progress
   // tile is visible are excluded. Jobs sharing a region use the deferred rule.
+  async requeueNoResult(ctx) {
+    this.noResultTimes = (this.noResultTimes || []).filter(at => Date.now() - at < 10 * 60 * 1000);
+    this.noResultTimes.push(Date.now());
+    if (this.noResultTimes.length >= 3) {
+      this.noResultTimes = [];
+      this.onAccountProblem?.('rate_limited', 'Google Flow made no result for several jobs in a row; resting this account');
+    }
+    const requeued = await callCore('media.flow-requeue', { job_id: ctx.jobId, delay: 60,
+      reason: 'Flow made no result for it (account likely throttled); queued again' }).catch(() => null);
+    if (requeued?.state !== 'queued') return false;
+    this.finish(ctx);
+    return true;
+  }
+
   // Google Flow failed tiles with "We noticed some unusual activity. Please
   // wait a few moments before retrying" (2026-11-29: account 1 sent bulk jobs
   // back to back and every new video failed so). The account rests; a job
