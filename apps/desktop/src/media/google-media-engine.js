@@ -823,6 +823,11 @@ class GoogleMediaEngine {
     runtime.lastRefreshAt = Date.now();
     runtime.setConsumerState('visual', runtime.lastStatus.connected);
     runtime.setConsumerState('music', runtime.lastStatus.music_signed_in);
+    // Restored signed in, Music never seen in this account: check it once.
+    if (runtime.lastStatus.connected && !runtime.lastStatus.music_signed_in && !runtime.musicProbeStarted) {
+      runtime.musicProbeStarted = true;
+      setTimeout(() => runtime.probeMusicHidden?.().catch(() => {}), 20000);
+    }
     const savedAt = Number(saved.updated_at || 0) * 1000;
     if (saved.challenged === true || saved.connected !== true || Date.now() - savedAt > STALE_STATUS_MS) {
       runtime.lastRefreshAt = 0;
