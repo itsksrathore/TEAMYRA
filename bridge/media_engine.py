@@ -103,6 +103,10 @@ def recovery_plan(job):
         "human_verification", "login_required", "credits_exhausted", "policy_refusal",
         "option_unavailable", "rate_limited", "reference_attach_failed", "core_timeout", "selector_failure", "output_mismatch", "result_match_failed", "provider_no_result", "download_failure", "browser_probe_failed",
     ) if name in text), "generation_failure")
+    # TEAMYRA Core did not answer the desktop worker in time (busy under a big
+    # queue): nothing about Flow, the existing submission can be resumed.
+    if category == "generation_failure" and ("core did not answer" in text or "media state is busy" in text):
+        category = "core_timeout"
     submission = job.get("provider_submission") or {}
     submitted = bool(submission.get("submitted_at"))
     possible = _possible_submission(job)
