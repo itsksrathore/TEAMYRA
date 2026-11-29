@@ -323,8 +323,12 @@ class MediaJobConsumer {
       try {
         const probe = await adapter.probe();
         const state = adapter.classifyProbe(probe);
+        // Google passes a page through accounts.google.com for a moment to
+        // refresh its cookies (CheckCookie, RotateCookies, SetSID, a passive
+        // ServiceLogin): that is not a sign-in page, keep waiting.
+        const transientAuth = /accounts\.google\.com\/(?:[^?#]*\/)?(?:checkcookie|rotatecookies|setsid|accounts\/setsid)|accounts\.google\.com\/servicelogin\?[^#]*passive=/i.test(probe.url || '');
         if (state.signedIn || state.challenged || state.rateLimited || state.creditsExhausted ||
-            /accounts\.google\.com\//i.test(probe.url || '') ||
+            (/accounts\.google\.com\//i.test(probe.url || '') && !transientAuth) ||
             [...(probe.labels || []), ...(probe.buttonLabels || [])].some(label => /^(?:sign in|log in|choose an account|continue with google)$/i.test(label.trim()))) return probe;
         lastError = new Error('Provider application is still loading');
         await sleep(250);
@@ -359,7 +363,14 @@ class MediaJobConsumer {
       const loaded = this.provider.adapter;
       return { adapter: loaded, probe: await this.stableProbe(loaded) };
     });
-    const classified = adapter.classifyProbe(probe);
+    let classified = adapter.classifyProbe(probe);
+    if (classified.challenged || !classified.signedIn) {
+      // Look again before parking the account: a page caught mid-load or
+      // mid-redirect read as signed out and parked account 1 again and again.
+      await sleep(5000);
+      const again = await this.ui.run(async () => this.stableProbe(this.provider.adapter)).catch(() => null);
+      if (again) classified = adapter.classifyProbe(again);
+    }
     if (classified.challenged) {
       await callCore('media.connection-update', { profile_id: this.profileId, patch: { connected: false, challenged: true, needs_user_auth: true, detail: 'Google requires human verification' } });
       if (await this.handOff(job, 'challenged', 'Google requires human verification')) return null;
@@ -804,6 +815,12 @@ class MediaJobConsumer {
       live.map(ctx => ({ ...ctx.job, provider_submission: ctx.submission, request: ctx.job.request })),
       { claimedKeys, allowNavigation: !this.activeDownloads.size, deepJobIds }));
     if (page.state === 'needs_user_auth') {
+      // One reading is not enough: a tab passing through a Google cookie
+      // refresh reads as signed out for a moment. Park only when it still
+      // reads so 20 s later.
+      const firstSeen = this.authMissSince || (this.authMissSince = Date.now());
+      if (Date.now() - firstSeen < 20000) return;
+      this.authMissSince = 0;
       await callCore('media.connection-update', { profile_id: this.profileId, patch: { connected: false, needs_user_auth: true,
         challenged: page.reason === 'human_verification', detail: 'Google Media sign-in is required' } }).catch(() => {});
       // Submitted jobs wait for this account; new work goes to the others.
@@ -815,6 +832,7 @@ class MediaJobConsumer {
       return;
     }
     if (page.state !== 'ok') return;
+    this.authMissSince = 0;
     if (page.rate_limited) this.backoff('Flow reported a rate limit', 60000);
     // Credits ran out for new work; accepted generations may still finish.
     if (page.credits_exhausted) {

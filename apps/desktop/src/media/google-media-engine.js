@@ -63,6 +63,7 @@ const STALE_STATUS_MS = 10 * 60 * 1000;
 // An account that ran out of Flow credits takes no new work for this long
 // while other accounts can (its accepted generations still finish).
 const CREDITS_PARK_MS = 30 * 60 * 1000;
+const RECHECK_DELAYS_MS = [45000, 90000, 180000, 300000, 600000, 600000];
 // One whose Flow upload terms are not accepted is tried again after this, or
 // as soon as the user opens it in TEAMYRA (where they can accept them).
 const TERMS_PARK_MS = 20 * 60 * 1000;
@@ -344,7 +345,28 @@ class GoogleMediaProfileRuntime {
     this.lastStatus = { ...this.lastStatus, connected: false, signed_in: false, needs_user_auth: true,
       challenged: kind === 'challenged', detail: this.parkReason };
     this.setConsumerState('visual', false);
+    this.scheduleRecheck?.();
     return true;
+  }
+
+  // A parked account is probed again on its own: most parks were a page read
+  // mid-redirect, and the account then stayed parked until the user pressed
+  // Connect (2026-11-29). Signed in again -> it takes work and its waiting
+  // jobs resume. Still signed out -> look again later, up to 30 min.
+  scheduleRecheck(attempt = 0) {
+    if (this.recheckTimer || attempt >= RECHECK_DELAYS_MS.length) return;
+    this.recheckTimer = setTimeout(async () => {
+      this.recheckTimer = null;
+      if (this.lastStatus.connected === true) return;
+      const status = await this.refreshConnection({ force: true, allowLoad: true }).catch(() => null);
+      if (status?.connected && !status.challenged) {
+        console.warn('[google-media] account ' + this.profileId + ' signed in again after a park: resuming');
+        await callCore('media.resume-auth', {}).catch(() => {});
+      } else {
+        this.scheduleRecheck(attempt + 1);
+      }
+    }, RECHECK_DELAYS_MS[attempt]);
+    this.recheckTimer.unref?.();
   }
 
   unpark() {
@@ -782,7 +804,12 @@ class GoogleMediaEngine {
     const savedAt = Number(saved.updated_at || 0) * 1000;
     if (saved.challenged === true || saved.connected !== true || Date.now() - savedAt > STALE_STATUS_MS) {
       runtime.lastRefreshAt = 0;
-      runtime.refreshConnection({ force: true, allowLoad: true }).catch(() => {});
+      // Signed in after all: the jobs a park left in needs_user_auth resume.
+      runtime.refreshConnection({ force: true, allowLoad: true }).then(status => {
+        if (status?.connected && !status.challenged) return callCore('media.resume-auth', {});
+        runtime.scheduleRecheck?.();
+        return null;
+      }).catch(() => {});
     }
   }
 

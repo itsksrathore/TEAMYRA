@@ -201,9 +201,13 @@ class GoogleFlowAutomationAdapter {
       probe?.promptFound === true;
     const explicitAuthUi = /(^|\|\s*)(sign in|log in|choose an account)(\s*\||$)/.test(labels) ||
       /accounts\.google\.com\/(service)?login/.test(links);
+    // The words also appear in prompts and project names on a signed-in Flow
+    // page: they count only when the page is not the signed-in Flow app
+    // (2026-11-29: account 1 kept being parked as 'human verification').
+    const signedInFlow = onFlow && authenticatedUi && !explicitAuthUi;
     return {
-      signedIn: onFlow && authenticatedUi && !explicitAuthUi,
-      challenged: CHALLENGE_WORDS.some(word => body.includes(word)),
+      signedIn: signedInFlow,
+      challenged: !signedInFlow && CHALLENGE_WORDS.some(word => body.includes(word)),
       rateLimited: RATE_WORDS.some(word => body.includes(word)),
       // Flow shows "Insufficient credits warning" as a button label, not as text.
       creditsExhausted: CREDIT_WORDS.some(word => body.includes(word) || labels.includes(word)),
