@@ -514,6 +514,13 @@ class GoogleMediaProfileRuntime {
           capabilities: this.lastStatus.capabilities, detail: this.lastStatus.detail
         } }).catch(() => {});
       }
+      // Flow Music was checked only in the account that runs Music, so every
+      // other signed-in account showed "Connect Music" (2026-11-29). Check it
+      // once, in a hidden tab, for an account whose Music was never seen.
+      if (connected && !musicConnected && !this.music.view && !this.musicProbeStarted) {
+        this.musicProbeStarted = true;
+        setTimeout(() => this.probeMusicHidden().catch(() => {}), 0);
+      }
       return this.snapshot();
     })();
 
@@ -609,6 +616,21 @@ class GoogleMediaProfileRuntime {
         this.signInWatch = null;
       }
     })();
+  }
+
+  async probeMusicHidden() {
+    if (this.music.view) return;
+    this.music.ensureView();
+    this.music.setVisible(false);
+    try {
+      await this.music.ensureLoaded();
+      await this.refreshConnection({ force: true, allowLoad: false });
+      console.warn('[google-media] account ' + this.profileId + ' Flow Music checked: ' +
+        (this.lastStatus.music_signed_in ? 'signed in' : 'not signed in'));
+    } finally {
+      // The tab was only for the check: close it unless the user opened Music.
+      if (!this.music.visible && !this.musicConsumer?.busy) this.music.destroy();
+    }
   }
 
   async showMusic() {
